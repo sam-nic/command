@@ -36,6 +36,9 @@
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   .card[hidden] { display: none; }
   .steps { list-style: none; margin: 14px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; color: var(--muted); }
+  .steps[hidden] { display: none; }
+  .problem-errors { margin: 0; padding-left: 20px; }
+  .problem-errors li + li { margin-top: 6px; }
   .steps li::before { content: "○"; display: inline-block; width: 22px; }
   .steps li.run { color: var(--fg); font-weight: 600; }
   .steps li.run::before { content: "◔"; color: var(--accent); }
@@ -203,8 +206,19 @@
     if (status.state !== "ok") return false;
     clearInterval(ticker);
     if (status.problem_errors?.length) {
-      show("err", "Сделка обновлена", "",
-        `<div class="hint">Не удалось обработать проблемы: ${esc(status.problem_errors.map(({ task_id }) => task_id).join(", "))}.</div>
+      const errors = status.problem_errors.map(({ task_id, error }) => {
+        const denied = /Scope denied|Planfix .*HTTP (401|403)\b/i.test(error || "");
+        const directoryWrite = /Planfix \/directory\/16568\/entry\/?[: ]/i.test(error || "");
+        let message = "Не удалось завершить обработку";
+        if (denied) {
+          message = directoryWrite
+            ? "Planfix не дал токену создать действие в справочнике (16568)"
+            : "Токену не хватило прав для операции в Planfix";
+        }
+        return `<li>Проблема №${esc(task_id)}. ${message}.</li>`;
+      }).join("");
+      show("err", "Чекап завершён частично", "Оценка сделки сохранена.",
+        `<div class="hint"><ul class="problem-errors">${errors}</ul></div>
         <div class="row"><button id="close">Закрыть</button></div>`);
       $("close").onclick = () => window.close();
       return true;
