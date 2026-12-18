@@ -23,6 +23,11 @@
   @media (prefers-reduced-motion: reduce) { .icon.spin { animation: none; } }
   h1 { margin: 0; font-size: 17px; font-weight: 600; }
   .sub { margin: 10px 0 0; color: var(--muted); }
+  .version { margin: 14px 0 0; color: var(--muted); font-size: 12px; }
+  .progress { margin: 14px 0 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; }
+  .current { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+  .history { list-style: none; margin: 8px 0 0; padding: 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+  .history li + li { margin-top: 4px; }
   .hint { margin: 12px 0 0; padding: 10px 12px; border-radius: 10px; background: var(--bad-soft); }
   .detail { margin: 12px 0 0; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); color: var(--muted);
             font: 12px/1.4 ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-word; max-height: 160px; overflow: auto; }
@@ -40,11 +45,16 @@
 </style>
 </head>
 <body>
-<div class="card" id="card" role="status" aria-live="polite">
-  <div class="head"><div class="icon spin" id="icon"></div><h1 id="title">Запускаю проверку…</h1></div>
+<div class="card" id="card">
+  <div class="head"><div class="icon spin" id="icon" aria-hidden="true"></div><h1 id="title" role="status">Запускаю проверку…</h1></div>
   <p class="sub" id="sub"></p>
-  <ul class="steps" id="steps" hidden><li id="s1">Команда отправлена в Planfix</li><li id="s2">Planfix запускает анализ</li><li id="s3">Анализ сделки</li></ul>
+  <ul class="steps" id="steps" hidden><li id="s1">Команда отправлена в Planfix</li><li id="s2">Planfix запускает анализ</li></ul>
+  <section class="progress" id="progress" aria-label="Ход проверки" hidden>
+    <p class="current" id="current" role="status"></p>
+    <ol class="history" id="history" aria-label="Предыдущие этапы" hidden></ol>
+  </section>
   <div id="extra"></div>
+  <p class="version" id="version" hidden></p>
   <div class="log" id="log" hidden></div>
 </div>
 <script>
@@ -69,7 +79,7 @@
     $("icon").textContent = kind === "ok" ? "✓" : kind === "err" ? "!" : "";
     $("title").textContent = title;
     $("sub").textContent = sub || "";
-    if (kind !== "spin") $("steps").hidden = true;
+    if (kind !== "spin") { $("steps").hidden = true; $("progress").hidden = true; }
     $("extra").innerHTML = extraHtml || "";
   }
   function fail(title, hint, detail) {
@@ -102,10 +112,18 @@
   }
 
   const t0 = Date.now();
-  const base = statusUrl ? statusUrl.replace(/\/status$/, "") : "";
+  const base = statusUrl.replace(/\/status$/, "");
   const polls = [];
-  // нажатие регистрируем в воркере: он сам заведёт тикет, если Planfix вызовет проверку слишком поздно или не вызовет вовсе
-  if (base) { try { fetch(base + "/click", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ task: payload.task, t0, email: payload.userEmail }), keepalive: true }); } catch {} }
+  const progressKey = crypto.randomUUID();
+  const registerClick = async () => {
+    try {
+      await fetch(base + "/click", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ task: payload.task, t0, email: payload.userEmail, progress_key: progressKey }),
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch (e) { log("click error", e.message); }
+  };
   // отправляет подробный отчёт воркеру; воркер заводит тикет интегратору. Ждём ответ до 10 с, чтобы честно показать результат.
   const report = async (kind, reason, elapsed) => {
     if (!base) return null;
@@ -118,6 +136,7 @@
   };
   try {
     show("spin", "Запускаю проверку…", "Отправляю команду в Planfix.");
+    await registerClick();
     const response = await fetch(callback, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), keepalive: true });
     let text = ""; try { text = await response.text(); } catch { text = ""; }
     log("Webhook status:", response.status, text);
@@ -127,61 +146,111 @@
     return;
   }
 
-  if (!statusUrl) { // универсальная команда без статуса: как раньше, закрываем окно
-    if (!debug) window.close();
-    return;
+  const tick = () => {
+    $("sub").textContent = `Прошло ${Math.round((Date.now() - t0) / 1000)} с`;
+  };
+  const statusNow = async () => {
+    const url = new URL(statusUrl, location.href);
+    url.searchParams.set("task", payload.task);
+    url.searchParams.set("after", t0);
+    const response = await fetch(url, {
+      cache: "no-store", headers: { "X-Progress-Key": progressKey }, signal: AbortSignal.timeout(6000),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const status = await response.json();
+    if (typeof status.version === "string" && status.version) {
+      $("version").textContent = `Версия ${status.version}`;
+      $("version").hidden = false;
+    }
+    return status;
+  };
+
+  function formatStep({ label, problem }) {
+    if (!problem) return label;
+    const position = problem.total > 1 ? ` (${problem.number} из ${problem.total})` : "";
+    return problem.name ? `${label}${position} — ${problem.name}` : `${label}${position}`;
+  }
+  let shownEvent;
+  function showProgress(events) {
+    const current = events.at(-1);
+    $("steps").hidden = true;
+    $("progress").hidden = false;
+    const eventKey = current ? JSON.stringify(current) : "";
+    if (shownEvent === eventKey) return;
+    shownEvent = eventKey;
+    $("current").textContent = current ? formatStep(current) : "Анализ запущен";
+    const previous = events.slice(-5, -1).reverse().map((entry) => {
+      const row = document.createElement("li");
+      row.textContent = formatStep(entry);
+      return row;
+    });
+    $("history").replaceChildren(...previous);
+    $("history").hidden = !previous.length;
   }
 
-  // этапы ожидания: после отправки Planfix сам запускает сценарий (обычно 30-60 с), затем идёт анализ
-  const setSteps = (n) => { // n: 2 = ждём Planfix, 3 = идёт анализ
-    $("steps").hidden = false;
-    ["s1", "s2", "s3"].forEach((id, i) => { $(id).className = i + 1 < n ? "done" : i + 1 === n ? "run" : ""; });
-  };
-  const tick = () => {
-    const sec = Math.round((Date.now() - t0) / 1000);
-    $("sub").textContent = sec < 120
-      ? `Прошло ${sec} с. Обычно проверка занимает до двух минут.`
-      : `Прошло ${sec} с. Planfix запускает сценарий дольше обычного.`;
-  };
-  // запрос статуса с таймаутом: сеть пользователя до воркера бывает нестабильной, зависший запрос не должен останавливать опрос
-  const getJson = async (url, ms) => {
-    const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), ms);
-    try { const r = await fetch(url, { cache: "no-store", signal: ctl.signal }); return await r.json(); } finally { clearTimeout(timer); }
-  };
-  const statusNow = (after) => getJson(`${statusUrl}?task=${encodeURIComponent(payload.task)}&after=${after}`, 6000);
   show("spin", "Идёт проверка…", "");
-  setSteps(2); tick();
-  const deadline = Date.now() + 150000; // дольше 2,5 минут: считаем сбоем и сообщаем администратору
-  while (Date.now() < deadline) {
-    await new Promise(r => setTimeout(r, Date.now() - t0 < 30000 ? 2500 : 5000));
-    tick();
-    let s = null;
-    try {
-      s = await statusNow(t0);
-    } catch (e) { log("status error", e && e.message); polls.push(`${Math.round((Date.now() - t0) / 1000)}с:нет связи`); continue; }
-    log("status", s);
-    polls.push(`${Math.round((Date.now() - t0) / 1000)}с:${s.state}`);
-    if (s.state === "running") { $("title").textContent = "Идёт анализ…"; setSteps(3); }
-    if (s.state === "ok") {
-      show("ok", "Готово", "Карточка сделки обновлена.");
-      if (!debug) setTimeout(() => window.close(), 1500);
-      return;
+  $("s1").className = "done";
+  $("s2").className = "run";
+  $("steps").hidden = false;
+  tick();
+  const ticker = setInterval(tick, 1000);
+  const completed = (status) => {
+    if (status.state === "error") {
+      clearInterval(ticker);
+      fail(status.title || "Проверка не выполнилась", status.hint, status.detail);
+      return true;
     }
-    if (s.state === "error") { fail(s.title || "Проверка не выполнилась", s.hint, s.detail); return; }
+    if (status.state !== "ok") return false;
+    clearInterval(ticker);
+    if (status.problem_errors?.length) {
+      show("err", "Сделка обновлена", "",
+        `<div class="hint">Не удалось обработать проблемы: ${esc(status.problem_errors.map(({ task_id }) => task_id).join(", "))}.</div>
+        <div class="row"><button id="close">Закрыть</button></div>`);
+      $("close").onclick = () => window.close();
+      return true;
+    }
+    show("ok", "Готово", status.result_status === "processed" ? "Проблема обновлена." : "Карточка сделки обновлена.");
+    if (!debug) setTimeout(() => window.close(), 1500);
+    return true;
+  };
+
+  const idleLimit = 150000;
+  let deadline = Date.now() + idleLimit;
+  let lastProgress;
+  while (Date.now() < deadline) {
+    try {
+      const s = await statusNow();
+      log("status", s);
+      polls.push(`${Math.round((Date.now() - t0) / 1000)}с:${s.state}`);
+      if (completed(s)) return;
+      if (s.state === "running") {
+        const events = s.history || [];
+        showProgress(events);
+        const latest = events.at(-1)?.at ?? s.ts;
+        if (latest !== lastProgress) {
+          lastProgress = latest;
+          deadline = Date.now() + idleLimit;
+        }
+      }
+    } catch (e) {
+      log("status error", e.message);
+      polls.push(`${Math.round((Date.now() - t0) / 1000)}с:нет связи`);
+    }
+    await new Promise(resolve => setTimeout(resolve, Date.now() - t0 < 30000 ? 2500 : 5000));
   }
   const elapsed = Math.round((Date.now() - t0) / 1000);
-  // последняя проверка: возможно, анализ давно выполнен, а страница просто не дозвалась до статуса
   try {
-    const fin = await statusNow(t0);
-    if (fin.state === "ok") { show("ok", "Готово", "Карточка сделки обновлена."); if (!debug) setTimeout(() => window.close(), 1500); return; }
-    if (fin.state === "error") { fail(fin.title || "Проверка не выполнилась", fin.hint, fin.detail); return; }
+    if (completed(await statusNow())) return;
   } catch {}
+  clearInterval(ticker);
+  $("steps").hidden = true;
+  $("progress").hidden = true;
   show("spin", "Проверка идёт слишком долго", "Отправляю подробный отчёт интегратору…");
   const rep = await report("timeout", `нет ответа сервиса за ${elapsed} с`, elapsed);
   if (rep && rep.skipped === "проверка выполнена успешно") { show("ok", "Готово", "Карточка сделки обновлена."); if (!debug) setTimeout(() => window.close(), 1500); return; }
   const sent = rep && (rep.ticket || rep.skipped === "уже заведён");
   fail("Проверка идёт слишком долго",
-    "За 2,5 минуты результат не пришёл. " + (sent ? "Тикет направлен интегратору. " : "Не удалось создать тикет автоматически: сообщите интегратору номер задачи. ") + "Нажмите «Повторить» или подождите: карточка может обновиться чуть позже.",
+    "За последние 2,5 минуты результат или новый этап не пришли. " + (sent ? "Тикет направлен интегратору. " : "Не удалось создать тикет автоматически: сообщите интегратору номер задачи. ") + "Нажмите «Повторить» или подождите: карточка может обновиться чуть позже.",
     `Задача ${payload.task}, прошло ${elapsed} с` + (rep && rep.ticket ? `\nТикет: ${rep.ticket}` : ""));
 })();
 </script>
